@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>sim2</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+    #sim { width: 100%; height: 100%; display: block; touch-action: none; }
+  </style>
+</head>
+<body>
+  <canvas id="sim"></canvas>
+  <script type="module">
+    // built by: wasm-pack build render --target web --out-dir web/pkg
+    import init, { start } from "./pkg/render.js";
+
+    await init();
+
+    // Pass a serialized `Scene` (e.g. JSON.stringify(scene)) as the second argument
+    // to show something else; undefined uses the built-in comet scene. The last
+    // argument is the frame rate, in both redraws and frames per simulated second.
+    start("sim", undefined, 30);
+  </script>
+</body>
+</html>
