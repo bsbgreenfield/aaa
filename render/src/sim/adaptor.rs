@@ -1,10 +1,15 @@
 //! Owns a propagator and turns its unevenly spaced output into frames spaced
-//! `time_scale / frame_rate` simulated seconds apart.
+//! `time_scale / frame_rate` simulated seconds apart. Earth orientation and the
+//! satellite's geodetic coordinates aren't part of the propagator's output; they are
+//! queried here by time, at whatever rate the caller wants.
 
-use std::{collections::VecDeque, time::Duration};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
-use glam::{Mat4, Quat, Vec3};
+use anise::time::{Epoch, Unit};
+use glam::{DMat3, DQuat, DVec3, Mat4, Quat};
+use nalgebra::Vector3;
 use sim_core::{
+    environment::{Earth, EnvError, GeodeticCoordinates},
     integrator::IntegrationError,
     propagators::{
         Propagate, Timestamped, six_dof_propagator::SixDofOutput, three_dof::ThreeDOFOutput,
@@ -13,9 +18,15 @@ use sim_core::{
 
 use super::worker::{StepResult, Worker};
 
+/// The minimum a propagator output must give the renderer.
 pub trait RenderSample: Timestamped {
-    /// Transform at `t`, where `self.time() <= t <= next.time()`.
-    fn interpolate(&self, next: &Self, t: f64) -> Mat4;
+    /// inertial position, at full precision
+    fn position(&self) -> DVec3;
+
+    /// body-to-inertial attitude; samples without one are drawn unrotated
+    fn rotation(&self) -> Quat {
+        Quat::IDENTITY
+    }
 }
 
 /// Fraction of the way from `a` to `b` that `t` lies.
@@ -30,22 +41,18 @@ fn alpha(a: &impl Timestamped, b: &impl Timestamped, t: f64) -> f32 {
 }
 
 impl RenderSample for ThreeDOFOutput {
-    fn interpolate(&self, next: &Self, t: f64) -> Mat4 {
-        let a = Vec3::from_array(self.position());
-        let b = Vec3::from_array(next.position());
-        Mat4::from_translation(a.lerp(b, alpha(self, next, t)))
+    fn position(&self) -> DVec3 {
+        DVec3::from_array(self.position())
     }
 }
 
 impl RenderSample for SixDofOutput {
-    fn interpolate(&self, next: &Self, t: f64) -> Mat4 {
-        let alpha = alpha(self, next, t);
-        let position = Vec3::from_array(self.position).lerp(Vec3::from_array(next.position), alpha);
-        // both ends are unit quaternions (the integrator renormalizes every step), and
-        // slerp takes the short way round even if the sign flipped between steps
-        let rotation =
-            Quat::from_array(self.rotation).slerp(Quat::from_array(next.rotation), alpha);
-        Mat4::from_rotation_translation(rotation, position)
+    fn position(&self) -> DVec3 {
+        DVec3::from_array(self.position)
+    }
+
+    fn rotation(&self) -> Quat {
+        Quat::from_array(self.rotation)
     }
 }
 
@@ -53,11 +60,34 @@ impl RenderSample for SixDofOutput {
 pub struct Frame {
     /// simulated time this frame shows
     pub time: f64,
+    /// interpolated inertial position, kept in f64 for geodetic queries
+    pub position: DVec3,
     pub transform: Mat4,
+}
+
+impl Frame {
+    /// The frame at `t`, where `a.time() <= t <= b.time()`.
+    fn between(a: &impl RenderSample, b: &impl RenderSample, t: f64) -> Self {
+        let alpha = alpha(a, b, t);
+        let position = a.position().lerp(b.position(), alpha as f64);
+        // both ends are unit quaternions (the integrator renormalizes every step), and
+        // slerp takes the short way round even if the sign flipped between steps
+        let rotation = a.rotation().slerp(b.rotation(), alpha);
+        Frame {
+            time: t,
+            position,
+            transform: Mat4::from_rotation_translation(rotation, position.as_vec3()),
+        }
+    }
 }
 
 pub struct PropagatorAdaptor<P: Propagate> {
     worker: Worker<P>,
+    /// the propagator's central body, shared with it, for time-based queries; the
+    /// propagator itself lives on the worker and can't be asked
+    earth: Arc<Earth>,
+    /// absolute time of the propagator's t = 0
+    start_epoch: Epoch,
     /// simulated seconds requested from the propagator per integration step
     chunk: Duration,
     start_time: f64,
@@ -88,11 +118,15 @@ where
     P::Output: RenderSample + Send,
 {
     /// `initial` is the propagator's starting point, which `simulate` never returns.
-    /// `frame_rate` is frames per wall second and `time_scale` simulated seconds per
-    /// wall second. The first integration steps are requested immediately.
+    /// `earth` and `start_epoch` should be the propagator's own, so queries agree with
+    /// what it integrated. `frame_rate` is frames per wall second and `time_scale`
+    /// simulated seconds per wall second. The first integration steps are requested
+    /// immediately.
     pub fn new(
         propagator: P,
         initial: P::Output,
+        earth: Arc<Earth>,
+        start_epoch: Epoch,
         frame_rate: f64,
         time_scale: f64,
         chunk: Duration,
@@ -105,6 +139,8 @@ where
         let low_water = (frames_per_chunk.ceil() as usize).max(1);
         let mut adaptor = PropagatorAdaptor {
             worker: Worker::spawn(propagator),
+            earth,
+            start_epoch,
             chunk,
             start_time: initial.time(),
             time_scale,
@@ -154,6 +190,27 @@ where
     /// The error that stopped propagation, if any.
     pub fn error(&self) -> Option<&IntegrationError> {
         self.error.as_ref()
+    }
+
+    /// The absolute time `t` simulated seconds after the start.
+    pub fn epoch_at(&self, t: f64) -> Epoch {
+        self.start_epoch + Unit::Second * t
+    }
+
+    /// Earth's attitude at simulated time `t`: rotates Earth-fixed vectors into the
+    /// inertial frame, i.e. the rotation to give the globe. Any `t` will do.
+    pub fn earth_rotation(&self, t: f64) -> Result<DQuat, EnvError> {
+        // the DCM goes inertial -> fixed, so the globe's attitude is its transpose;
+        // nalgebra and glam are both column-major
+        let to_fixed = self.earth.rotation(self.epoch_at(t))?.rot_mat;
+        let to_fixed = DMat3::from_cols_slice(to_fixed.as_slice());
+        Ok(DQuat::from_mat3(&to_fixed.transpose()))
+    }
+
+    /// The point on the Earth below the satellite in `frame`.
+    pub fn geodetic(&self, frame: &Frame) -> Result<GeodeticCoordinates, EnvError> {
+        let r = Vector3::from(frame.position.to_array());
+        self.earth.geodetic(self.epoch_at(frame.time), r)
     }
 
     /// Take every result the worker has finished, in request order.
@@ -206,10 +263,8 @@ where
                 if t > sample.time() {
                     break;
                 }
-                self.frames.push_back(Frame {
-                    time: t,
-                    transform: self.last_sample.interpolate(&sample, t),
-                });
+                self.frames
+                    .push_back(Frame::between(&self.last_sample, &sample, t));
                 self.next_frame_index += 1;
             }
             self.last_sample = sample;
@@ -220,8 +275,8 @@ where
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use sim_core::{
-        dynamics::two_body::TwoBody, integrator::RungeKuttaSettings,
-        state_models::three_DOF_grav_3d::Gravity3DState,
+        dynamics::two_body::TwoBody, environment::orientation::NonRotating,
+        integrator::RungeKuttaSettings, state_models::three_DOF_grav_3d::Gravity3DState,
     };
     use web_time::Instant;
 
@@ -247,10 +302,8 @@ mod tests {
     }
 
     impl RenderSample for LinearOutput {
-        fn interpolate(&self, next: &Self, t: f64) -> Mat4 {
-            let alpha = (t - self.time) / (next.time - self.time);
-            let x = self.x + (next.x - self.x) * alpha;
-            Mat4::from_translation(Vec3::new(x as f32, 0.0, 0.0))
+        fn position(&self) -> DVec3 {
+            DVec3::new(self.x, 0.0, 0.0)
         }
     }
 
@@ -283,6 +336,15 @@ mod tests {
         }
     }
 
+    fn epoch() -> Epoch {
+        Epoch::from_tdb_seconds(0.0)
+    }
+
+    /// unit-radius, non-spinning body for the canonical-unit tests
+    fn unit_earth() -> Arc<Earth> {
+        Arc::new(Earth::new(1.0, Arc::new(NonRotating::sphere(1.0))))
+    }
+
     /// Drain the adaptor, spinning while the worker thread catches up.
     fn drain<P>(adaptor: &mut PropagatorAdaptor<P>) -> Vec<Frame>
     where
@@ -305,7 +367,15 @@ mod tests {
     fn frames_are_evenly_spaced_and_interpolated_across_chunks() {
         let propagator = LinearPropagator::new(3.0);
         let initial = LinearOutput { time: 0.0, x: 0.0 };
-        let mut adaptor = PropagatorAdaptor::new(propagator, initial, 10.0, 1.0, Duration::from_secs(1));
+        let mut adaptor = PropagatorAdaptor::new(
+            propagator,
+            initial,
+            unit_earth(),
+            epoch(),
+            10.0,
+            1.0,
+            Duration::from_secs(1),
+        );
 
         let frames = drain(&mut adaptor);
 
@@ -329,9 +399,20 @@ mod tests {
         let propagator = LinearPropagator::new(100.0);
         let initial = LinearOutput { time: 0.0, x: 0.0 };
         // 10 fps at 50x: frames are 5 simulated seconds apart, i.e. five 1 s chunks each
-        let mut adaptor =
-            PropagatorAdaptor::new(propagator, initial, 10.0, 50.0, Duration::from_secs(1));
-        assert!(adaptor.in_flight > 1, "only {} chunk requested", adaptor.in_flight);
+        let mut adaptor = PropagatorAdaptor::new(
+            propagator,
+            initial,
+            unit_earth(),
+            epoch(),
+            10.0,
+            50.0,
+            Duration::from_secs(1),
+        );
+        assert!(
+            adaptor.in_flight > 1,
+            "only {} chunk requested",
+            adaptor.in_flight
+        );
         assert_eq!(adaptor.frame_rate(), 10.0);
 
         let frames = drain(&mut adaptor);
@@ -341,7 +422,11 @@ mod tests {
         assert_eq!(frames.len(), 21);
         for (k, frame) in frames.iter().enumerate() {
             let expected = k as f64 * 5.0;
-            assert!((frame.time - expected).abs() < 1e-9, "frame {k} at {}", frame.time);
+            assert!(
+                (frame.time - expected).abs() < 1e-9,
+                "frame {k} at {}",
+                frame.time
+            );
             let x = frame.transform.w_axis.x as f64;
             assert!((x - expected).abs() < 1e-4, "frame {k}: x = {x}");
         }
@@ -351,7 +436,15 @@ mod tests {
     fn next_step_is_requested_while_frames_remain() {
         let propagator = LinearPropagator::new(100.0);
         let initial = LinearOutput { time: 0.0, x: 0.0 };
-        let mut adaptor = PropagatorAdaptor::new(propagator, initial, 10.0, 1.0, Duration::from_secs(1));
+        let mut adaptor = PropagatorAdaptor::new(
+            propagator,
+            initial,
+            unit_earth(),
+            epoch(),
+            10.0,
+            1.0,
+            Duration::from_secs(1),
+        );
 
         let deadline = Instant::now() + Duration::from_secs(10);
         while adaptor.next_frame().is_none() {
@@ -373,11 +466,20 @@ mod tests {
         let propagator = TwoBody3DOFPropagator::new(
             RungeKuttaSettings::default(),
             TwoBody { mu: 1.0 },
+            epoch(),
             Some(period),
             start,
         );
         let initial = propagator.current_output();
-        let mut adaptor = PropagatorAdaptor::new(propagator, initial, 30.0, 1.0, Duration::from_secs(1));
+        let mut adaptor = PropagatorAdaptor::new(
+            propagator,
+            initial,
+            unit_earth(),
+            epoch(),
+            30.0,
+            1.0,
+            Duration::from_secs(1),
+        );
 
         let frames = drain(&mut adaptor);
 
@@ -393,7 +495,7 @@ mod tests {
 
     #[test]
     fn drives_six_dof_propagator() {
-        use nalgebra::{Matrix3, Quaternion, Vector3};
+        use nalgebra::{Matrix3, Quaternion};
         use sim_core::{
             dynamics::six_dof::SixDof3DTwoBody, propagators::six_dof_propagator::SixDofPropagator,
             state_models::six_dof_3d::SixDofGravState,
@@ -406,7 +508,7 @@ mod tests {
         let dynamics = SixDof3DTwoBody {
             satellite_area: 1.0,
             satellite_mass: 1.0,
-            main_body_mu: 1.0,
+            main_body: unit_earth(),
             inertia_tensor: inertia,
             inertia_inv: inertia,
         };
@@ -416,10 +518,23 @@ mod tests {
             quaternion: Quaternion::identity(),
             omega_0: Vector3::new(0.0, 0.0, spin),
         };
-        let propagator =
-            SixDofPropagator::new(RungeKuttaSettings::default(), dynamics, Some(3.0), start);
+        let propagator = SixDofPropagator::new(
+            RungeKuttaSettings::default(),
+            dynamics,
+            epoch(),
+            Some(3.0),
+            start,
+        );
         let initial = propagator.current_output();
-        let mut adaptor = PropagatorAdaptor::new(propagator, initial, 30.0, 1.0, Duration::from_secs(1));
+        let mut adaptor = PropagatorAdaptor::new(
+            propagator,
+            initial,
+            unit_earth(),
+            epoch(),
+            30.0,
+            1.0,
+            Duration::from_secs(1),
+        );
 
         let frames = drain(&mut adaptor);
 
@@ -435,6 +550,26 @@ mod tests {
                 rotation.angle_between(expected),
                 frame.time
             );
+
+            // equatorial circular orbit over a non-spinning unit sphere: on the surface,
+            // on the equator, with longitude tracking the orbit angle (unit mean motion)
+            let geo = adaptor.geodetic(frame).unwrap();
+            assert!(
+                geo.alt.abs() < 1e-2,
+                "alt {} at t = {}",
+                geo.alt,
+                frame.time
+            );
+            assert!(
+                geo.lat.abs() < 1e-9,
+                "lat {} at t = {}",
+                geo.lat,
+                frame.time
+            );
+            let long = frame.time.to_degrees();
+            assert!((geo.long - long).abs() < 0.5, "long {} vs {long}", geo.long);
+            let earth = adaptor.earth_rotation(frame.time).unwrap();
+            assert!(earth.angle_between(DQuat::IDENTITY) < 1e-12);
         }
     }
 }

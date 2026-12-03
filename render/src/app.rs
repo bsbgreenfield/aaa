@@ -79,6 +79,23 @@ impl App {
         if let Some(frame) = self.adaptor.next_frame() {
             renderer.instances[1].transform =
                 satellite_transform(&self.scene.satellites[0], frame.transform);
+
+            // derived on demand from the frame's time and position, not carried in the
+            // propagator's output
+            match (
+                self.adaptor.earth_rotation(frame.time),
+                self.adaptor.geodetic(&frame),
+            ) {
+                (Ok(earth), Ok(geo)) => log::info!(
+                    "t {:9.2} s  lat {:+8.3}  long {:+9.3}  alt {:10.3}  earth rotation {:.3} rad",
+                    frame.time,
+                    geo.lat,
+                    geo.long,
+                    geo.alt,
+                    earth.to_axis_angle().1,
+                ),
+                (Err(e), _) | (_, Err(e)) => log::warn!("earth query failed: {e}"),
+            }
         }
         renderer.render();
     }

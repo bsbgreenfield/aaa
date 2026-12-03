@@ -5,3 +5,5 @@ edition = "2024"
 
 [dependencies]
 nalgebra = "0.35"
+anise = {version = "1.0.0-beta", default-features = false}
+bytes = "1"

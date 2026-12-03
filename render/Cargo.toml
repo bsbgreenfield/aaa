@@ -9,6 +9,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 sim_core = { path = "../core" }
+anise = { version = "1.0.0-beta", default-features = false }
 bytemuck = { version = "1.25.2", features = ["derive"] }
 glam = { version = "0.34.3", features = ["bytemuck"] }
 log = "0.4.35"

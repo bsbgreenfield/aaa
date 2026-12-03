@@ -4,12 +4,17 @@
 mod adaptor;
 mod worker;
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 pub use adaptor::{Frame, PropagatorAdaptor, RenderSample};
+use anise::time::Epoch;
 use nalgebra::{Matrix3, Quaternion, Vector3};
 use sim_core::{
     dynamics::{six_dof::SixDof3DTwoBody, two_body::TwoBody},
+    environment::{
+        Earth,
+        orientation::{AniseOrientation, NonRotating},
+    },
     integrator::RungeKuttaSettings,
     propagators::{six_dof_propagator::SixDofPropagator, three_dof::TwoBody3DOFPropagator},
     state_models::{six_dof_3d::SixDofGravState, three_DOF_grav_3d::Gravity3DState},
@@ -41,9 +46,19 @@ pub fn three_dof_adaptor_for_scene(scene: &Scene, frame_rate: f64) -> ThreeDofAd
     let dynamics = TwoBody {
         mu: scene.central_body.mu,
     };
-    let propagator = TwoBody3DOFPropagator::new(settings(frame_rate), dynamics, None, start);
+    let propagator =
+        TwoBody3DOFPropagator::new(settings(frame_rate), dynamics, start_epoch(), None, start);
     let initial = propagator.current_output();
-    PropagatorAdaptor::new(propagator, initial, frame_rate, scene.time_scale, CHUNK)
+    // point-mass dynamics have no body model, so give the queries one matching the scene
+    PropagatorAdaptor::new(
+        propagator,
+        initial,
+        static_central_body(scene),
+        start_epoch(),
+        frame_rate,
+        scene.time_scale,
+        CHUNK,
+    )
 }
 
 /// Orbit and attitude of the scene's first satellite, including gravity-gradient torque.
@@ -63,15 +78,39 @@ pub fn six_dof_adaptor_for_scene(scene: &Scene, frame_rate: f64) -> SixDofAdapto
         // unused by the current dynamics, which only model gravity
         satellite_area: 1.0,
         satellite_mass: 1.0,
-        main_body_mu: scene.central_body.mu,
+        main_body: spinning_earth(scene),
         inertia_tensor: inertia,
         inertia_inv: inertia
             .try_inverse()
             .expect("satellite inertia moments must all be non-zero"),
     };
-    let propagator = SixDofPropagator::new(settings(frame_rate), dynamics, None, start);
+    let propagator =
+        SixDofPropagator::new(settings(frame_rate), dynamics, start_epoch(), None, start);
     let initial = propagator.current_output();
-    PropagatorAdaptor::new(propagator, initial, frame_rate, scene.time_scale, CHUNK)
+    let earth = propagator.dynamics().main_body.clone();
+    let start_epoch = propagator.start_epoch();
+    PropagatorAdaptor::new(
+        propagator,
+        initial,
+        earth,
+        start_epoch,
+        frame_rate,
+        scene.time_scale,
+        CHUNK,
+    )
+}
+
+fn spinning_earth(scene: &Scene) -> Arc<Earth> {
+    Arc::new(Earth::new(
+        scene.central_body.mu,
+        Arc::new(AniseOrientation::iau_earth()),
+    ))
+}
+fn static_central_body(scene: &Scene) -> Arc<Earth> {
+    Arc::new(Earth::new(
+        scene.central_body.mu,
+        Arc::new(NonRotating::sphere(scene.central_body.radius)),
+    ))
 }
 
 fn propagated_satellite(scene: &Scene) -> &Satellite {
@@ -82,6 +121,11 @@ fn propagated_satellite(scene: &Scene) -> &Satellite {
         .satellites
         .first()
         .expect("scene needs at least one satellite to propagate")
+}
+
+/// scenes have no calendar date; J2000 is as good a t = 0 as any
+fn start_epoch() -> Epoch {
+    Epoch::from_tdb_seconds(0.0)
 }
 
 fn settings(frame_rate: f64) -> RungeKuttaSettings {

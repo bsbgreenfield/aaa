@@ -1,3 +1,5 @@
+use anise::time::Epoch;
+
 use crate::{
     dynamics::{Dynamics, two_body::TwoBody},
     propagators::{Observe, Propagator, Timestamped},
@@ -5,14 +7,14 @@ use crate::{
 
 pub type TwoBody3DOFPropagator = Propagator<TwoBody, ThreeDOFOutput>;
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ThreeDOFOutput {
     time: f64,
-    position: [f32; 3],
+    position: [f64; 3],
 }
 
 impl ThreeDOFOutput {
-    pub fn position(&self) -> [f32; 3] {
+    pub fn position(&self) -> [f64; 3] {
         self.position
     }
 }
@@ -24,10 +26,10 @@ impl Timestamped for ThreeDOFOutput {
 }
 
 impl Observe<TwoBody> for ThreeDOFOutput {
-    fn observe(t: f64, s: &<TwoBody as Dynamics>::State, _: &TwoBody) -> Self {
+    fn observe(_: Epoch, t: f64, s: &<TwoBody as Dynamics>::State, _: &TwoBody) -> Self {
         ThreeDOFOutput {
             time: t,
-            position: [s.x as f32, s.y as f32, s.z as f32],
+            position: [s.x, s.y, s.z],
         }
     }
 }

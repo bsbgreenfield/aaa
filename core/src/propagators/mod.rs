@@ -1,5 +1,7 @@
 use std::{marker::PhantomData, time::Duration};
 
+use anise::time::{Epoch, Unit};
+
 use crate::{
     dynamics::Dynamics,
     integrator::{IntegrationError, RungeKuttaSettings, rk78::integrate},
@@ -15,7 +17,9 @@ pub trait Timestamped {
 
 /// How a scenario turns integrator state into the samples it hands out.
 pub trait Observe<D: Dynamics>: Timestamped {
-    fn observe(t: f64, state: &D::State, dynamics: &D) -> Self;
+    /// `t` is seconds since the propagator's start epoch; `epoch` is the same instant
+    /// as an absolute time
+    fn observe(epoch: Epoch, t: f64, state: &D::State, dynamics: &D) -> Self;
 }
 
 /// Something that can be stepped forward in chunks of simulated time.
@@ -32,6 +36,8 @@ pub trait Propagate {
 pub struct Propagator<D: Dynamics, O> {
     settings: RungeKuttaSettings,
     dynamics_model: D,
+    /// absolute time of t = 0; the integrator itself only sees seconds since this
+    start_epoch: Epoch,
     curr_state: D::State,
     curr_time: f64,
     end_time: f64,
@@ -42,6 +48,7 @@ impl<D: Dynamics, O: Observe<D>> Propagator<D, O> {
     pub fn new(
         settings: RungeKuttaSettings,
         dynamics: D,
+        start_epoch: Epoch,
         period: Option<f64>,
         mut start: D::State,
     ) -> Self {
@@ -50,6 +57,7 @@ impl<D: Dynamics, O: Observe<D>> Propagator<D, O> {
         Self {
             settings,
             dynamics_model: dynamics,
+            start_epoch,
             curr_state: start,
             curr_time: 0.0,
             end_time: period.unwrap_or(f64::MAX), // probably should force a limit, or have a
@@ -61,7 +69,25 @@ impl<D: Dynamics, O: Observe<D>> Propagator<D, O> {
     /// The sample for the state the propagator is currently sitting at, which `simulate`
     /// won't return; use it to seed consumers before the first call.
     pub fn current_output(&self) -> O {
-        O::observe(self.curr_time, &self.curr_state, &self.dynamics_model)
+        self.observe(self.curr_time, &self.curr_state)
+    }
+
+    /// The model being integrated, e.g. to reach the Earth it shares with other satellites.
+    pub fn dynamics(&self) -> &D {
+        &self.dynamics_model
+    }
+
+    pub fn start_epoch(&self) -> Epoch {
+        self.start_epoch
+    }
+
+    /// The absolute time `t` seconds after the start epoch.
+    pub fn epoch_at(&self, t: f64) -> Epoch {
+        self.start_epoch + Unit::Second * t
+    }
+
+    fn observe(&self, t: f64, state: &D::State) -> O {
+        O::observe(self.epoch_at(t), t, state, &self.dynamics_model)
     }
 }
 
@@ -94,7 +120,7 @@ impl<D: Dynamics, O: Observe<D>> Propagate for Propagator<D, O> {
         Ok(res
             .into_iter()
             .skip(1)
-            .map(|(t, s)| O::observe(t, &s, &self.dynamics_model))
+            .map(|(t, s)| self.observe(t, &s))
             .collect())
     }
 }

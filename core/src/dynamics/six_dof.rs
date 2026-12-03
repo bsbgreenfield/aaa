@@ -1,11 +1,13 @@
+use std::sync::Arc;
+
 use nalgebra::Vector3;
 
-use crate::{dynamics::Dynamics, state_models::six_dof_3d::SixDofGravState};
+use crate::{dynamics::Dynamics, environment::Earth, state_models::six_dof_3d::SixDofGravState};
 
 pub struct SixDof3DTwoBody {
     pub satellite_area: f64,
     pub satellite_mass: f64,
-    pub main_body_mu: f64,
+    pub main_body: Arc<Earth>,
     pub inertia_tensor: nalgebra::Matrix3<f64>,
     pub inertia_inv: nalgebra::Matrix3<f64>,
 }
@@ -13,7 +15,7 @@ pub struct SixDof3DTwoBody {
 impl SixDof3DTwoBody {
     fn grav_gradient_torque(&self, pos: Vector3<f64>, pos_norm: f64) -> Vector3<f64> {
         let r_hat = pos / pos_norm;
-        let coeff = 3. * self.main_body_mu / pos_norm.powi(3);
+        let coeff = 3. * self.main_body.mu_km3_s2 / pos_norm.powi(3);
         coeff * r_hat.cross(&(self.inertia_tensor * r_hat))
     }
 }
@@ -24,7 +26,7 @@ impl Dynamics for SixDof3DTwoBody {
     fn derivative(&self, t: f64, s: &Self::State) -> Self::State {
         let pos_norm = s.position.norm();
 
-        let a_grav = -self.main_body_mu * s.position / pos_norm.powi(3);
+        let a_grav = -self.main_body.mu_km3_s2 * s.position / pos_norm.powi(3);
 
         let attitude = nalgebra::UnitQuaternion::from_quaternion(s.quaternion);
 
